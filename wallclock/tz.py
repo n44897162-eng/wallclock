@@ -31,6 +31,8 @@ no such pair; a test pins the known count for several zones).
 from __future__ import annotations
 
 import functools
+import importlib
+import importlib.metadata
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -327,7 +329,15 @@ def _first_instant_with_offset(zone: Zone, lo: datetime, hi: datetime, want: tim
 
 
 def tzdata_version() -> str | None:
-    """Version string of the host tzdata, for reproducibility footers."""
+    """Version string of the tzdata in use, for reproducibility footers.
+
+    Linux ships ``tzdata.zi`` with a ``version 2026e`` header line. Windows has
+    no system tz database at all and gets its zones from the ``tzdata`` wheel
+    (a hard requirement there), where the header is ``# version 2026.6`` - a
+    dotted, not a lettered, suffix. macOS has neither file shape. Reporting
+    None there made every report on those platforms say "tzdata unknown", which
+    defeats the point of the footer.
+    """
     for path in _TZDATA_CANDIDATES:
         p = Path(path)
         if not p.exists():
@@ -336,10 +346,23 @@ def tzdata_version() -> str | None:
             head = p.read_text(errors="replace")[:400]
         except OSError:  # pragma: no cover - unreadable system file
             continue
-        m = re.search(r"version\s+([0-9]{4}[a-z]+)", head, re.I)
+        m = re.search(r"version\s+([0-9]{4}[a-z])", head, re.I)
         if m:
             return m.group(1)
-    return None
+    # No system database (Windows, macOS, or a slim container): ask the
+    # zoneinfo backend itself, which is the tzdata actually resolving zones.
+    for module in ("tzdata", "zoneinfo"):
+        try:
+            mod = importlib.import_module(module)
+        except ImportError:
+            continue
+        version = getattr(mod, "IANA_VERSION", None) or getattr(mod, "__version__", None)
+        if version:
+            return str(version)
+    try:  # last resort: the distribution version of the wheel
+        return importlib.metadata.version("tzdata")
+    except importlib.metadata.PackageNotFoundError:  # pragma: no cover
+        return None
 
 
 def list_zones() -> list[str]:

@@ -170,4 +170,15 @@ def test_transition_near_finds_the_last_one() -> None:
 def test_tzdata_version_is_reported_when_available() -> None:
     v = tzdata_version()
     if v is not None:
-        assert re.fullmatch(r"\d{4}[a-z]+", v), v
+        # Linux headers say 2026e (tzdata.zi), the Windows tzdata wheel says
+        # 2026.6, and zoneinfo may expose a release string. Accept those shapes;
+        # the old pattern allowed only the lettered one.
+        assert re.fullmatch(r"\d{4}[a-z]|\d{4}(\.\d+)+", v), v
+
+
+def test_tzdata_version_is_found_on_this_platform() -> None:
+    """The reproducibility footer must never read 'tzdata unknown' on a host
+    that can resolve zones at all. Windows has no /usr/share/zoneinfo, which is
+    exactly where the old lookup gave up."""
+    assert get_zone("Europe/Berlin") is not None
+    assert tzdata_version() is not None, "tzdata version missing despite a working zone database"
