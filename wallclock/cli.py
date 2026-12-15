@@ -26,7 +26,7 @@ from .errors import WallclockError
 from .repair import repair as repair_schedule
 from .report import render_html, render_ics, render_json, render_markdown, render_text
 from .schedule import Schedule
-from .tz import AMBIGUOUS_POLICIES, GAP_POLICIES, UTC, Policy, format_offset, get_zone, list_zones
+from .tz import AMBIGUOUS_POLICIES, GAP_POLICIES, UTC, Policy, format_iso as _iso, format_offset, get_zone, list_zones
 from .verify import (
     format_duration,
     horizon,
@@ -537,10 +537,6 @@ def _write(text: str, path: str | None) -> None:
         Path(path).write_text(text, encoding="utf-8")
     else:
         sys.stdout.write(text)
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -31,7 +31,7 @@ from typing import Iterable, Sequence
 from .cron import parse_cron
 from .errors import HorizonError, SpecError
 from .schedule import Firing, Schedule
-from .tz import Transition, Zone, format_offset, get_zone, tzdata_version
+from .tz import Transition, Zone, format_iso as _iso, format_offset, get_zone, tzdata_version
 
 UTC = timezone.utc
 SECOND = timedelta(seconds=1)
@@ -828,10 +828,6 @@ def _transition_for(zone: Zone, local: datetime, transitions: Sequence[Transitio
 def _local_noon_utc(sim: Simulation, day: date) -> datetime:
     resolutions = sim.zone.resolve(datetime.combine(day, time(12, 0)), _clamp_policy())
     return resolutions[0].utc if resolutions else sim.lo
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _jsonable(value):
