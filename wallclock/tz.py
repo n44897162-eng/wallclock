@@ -381,3 +381,8 @@ def _fmt_off(off: timedelta) -> str:
 
 def format_offset(off: timedelta) -> str:
     return _fmt_off(off)
+
+
+def format_iso(dt: datetime) -> str:
+    """UTC instant as ISO-8601 with a Z suffix (one shared spelling)."""
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
