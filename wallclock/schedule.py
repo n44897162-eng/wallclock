@@ -30,7 +30,6 @@ from .tz import DEFAULT_POLICY, Policy, Resolution, Zone, get_zone
 UTC = timezone.utc
 #: generous margin (in wall-clock time) used when expanding a rule for a UTC window
 _EXPAND = timedelta(days=2)
-_MAX_IDS = 2_000_000
 
 
 @dataclass(frozen=True)
@@ -71,6 +70,7 @@ class Schedule:
     rrule: rrule_mod.RRule | None = None
     policy: Policy = DEFAULT_POLICY
     anchor: str = "local"  # "local" | "utc"
+    until_utc: datetime | None = None  # absolute upper bound from UNTIL=...Z
 
     def __post_init__(self) -> None:
         if self.kind not in ("cron", "rrule"):
@@ -105,8 +105,10 @@ class Schedule:
     ) -> "Schedule":
         zone = get_zone(timezone)
         start = _as_datetime(dtstart, zone)
-        rule = rrule_mod.parse_rrule(_localise_until(text, zone), start)
-        return cls(kind="rrule", zone=zone, rrule=rule, policy=policy, anchor=anchor)
+        localised, until_utc = _localise_until(text, zone, anchor)
+        rule = rrule_mod.parse_rrule(localised, start)
+        return cls(kind="rrule", zone=zone, rrule=rule, policy=policy, anchor=anchor,
+                   until_utc=until_utc)
 
     @classmethod
     def from_dict(cls, spec: dict) -> "Schedule":
@@ -117,7 +119,7 @@ class Schedule:
         if not tz_name:
             raise SpecError("schedule needs a 'timezone'")
         policy_d = spec.get("policy") or {}
-        if isinstance(policy_d, str):
+        if not isinstance(policy_d, dict):
             raise SpecError("policy must be a mapping like {gap: skip, ambiguous: earlier}")
         policy = Policy(
             gap=policy_d.get("gap", DEFAULT_POLICY.gap),
@@ -133,7 +135,23 @@ class Schedule:
         dtstart = spec.get("dtstart")
         if not dtstart:
             raise SpecError("rrule schedule needs a 'dtstart'")
-        return cls.from_rrule(str(spec["rrule"]), dtstart, tz_name, policy=policy, anchor=anchor)
+        schedule = cls.from_rrule(str(spec["rrule"]), dtstart, tz_name, policy=policy, anchor=anchor)
+        raw_until = spec.get("until_utc")
+        if raw_until:
+            if isinstance(raw_until, datetime):
+                until_utc = raw_until
+            else:
+                text = str(raw_until).strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    until_utc = datetime.fromisoformat(text)
+                except ValueError:
+                    raise SpecError(f"bad until_utc {raw_until!r}") from None
+            if until_utc.tzinfo is None:
+                until_utc = until_utc.replace(tzinfo=UTC)
+            schedule = replace(schedule, until_utc=until_utc.astimezone(UTC))
+        return schedule
 
     # -- simulation --------------------------------------------------------
     def fire(self, lo: datetime, hi: datetime, limit: int | None = None) -> list[Firing]:
@@ -180,14 +198,16 @@ class Schedule:
             return
         seq = 0
         for local in self._recurrence_ids(lo, hi):
+            resolutions = self._resolve(local)
+            if self.kind == "rrule" and self.until_utc is not None and resolutions:
+                resolutions = [r for r in resolutions if r.utc <= self.until_utc]
+                if not resolutions:
+                    continue
             seq += 1
-            yield seq, local, self._resolve(local)
+            yield seq, local, resolutions
 
     def fire_all(self, lo: datetime, hi: datetime, limit: int = 100_000) -> list[Firing]:
-        firings = self.fire(lo, hi)
-        if len(firings) > limit:
-            raise HorizonError(f"{len(firings)} firings exceeds limit {limit}; narrow the horizon")
-        return firings
+        return self.fire(lo, hi, limit=limit)
 
     def _recurrence_ids(self, lo: datetime, hi: datetime) -> Iterator[datetime]:
         local_lo = self.zone.wall(lo) - _EXPAND
@@ -200,13 +220,7 @@ class Schedule:
             yield from self.cron.iter_local(local_lo, local_hi)
             return
         assert self.rrule is not None
-        made = 0
-        for dt in self.rrule.iter_local(local_hi):
-            if dt < local_lo:
-                made += 1
-                if made > _MAX_IDS:
-                    raise HorizonError("recurrence has too many instances before the horizon")
-                continue
+        for dt in self.rrule.iter_local(local_hi, start=local_lo):
             yield dt
 
     def _resolve(self, local: datetime) -> list[Resolution]:
@@ -226,6 +240,8 @@ class Schedule:
             assert self.rrule is not None
             out["rrule"] = self.rrule.raw
             out["dtstart"] = self.rrule.dtstart.isoformat(timespec="minutes")
+            if self.until_utc is not None:
+                out["until_utc"] = self.until_utc.isoformat()
         return out
 
     def describe(self) -> str:
@@ -242,12 +258,16 @@ class Schedule:
         return replace(self, anchor=anchor)
 
     def with_cron(self, expr: str) -> "Schedule":
-        return replace(self, cron=cron_mod.parse_cron(expr), kind="cron")
+        return replace(self, cron=cron_mod.parse_cron(expr), kind="cron", until_utc=None)
 
     def with_rrule(self, text: str, dtstart: datetime | None = None) -> "Schedule":
         assert self.rrule is not None
         start = dtstart or self.rrule.dtstart
-        return replace(self, kind="rrule", rrule=rrule_mod.parse_rrule(text, start))
+        localised, until_utc = _localise_until(text, self.zone, self.anchor)
+        if until_utc is None and text == self.rrule.raw:
+            until_utc = self.until_utc
+        return replace(self, kind="rrule", rrule=rrule_mod.parse_rrule(localised, start),
+                       until_utc=until_utc)
 
     # -- self-knowledge ----------------------------------------------------
     def warnings(self) -> list[str]:
@@ -284,15 +304,20 @@ def _as_datetime(value: datetime | str, zone: Zone) -> datetime:
     return dt.replace(second=0, microsecond=0)
 
 
-_UNTIL_Z = re.compile(r"(UNTIL=\d{8}T\d{6}Z)", re.I)
+_UNTIL_Z = re.compile(r"(UNTIL\s*=\s*(\d{8}T\d{6})Z)", re.I)
 
 
-def _localise_until(text: str, zone: Zone) -> str:
-    """RRULE UNTIL with ``Z`` is an absolute instant; convert it to wall clock."""
+def _localise_until(
+    text: str, zone: Zone, anchor: str = "local"
+) -> tuple[str, datetime | None]:
+    """Convert ``UNTIL=...Z`` to the rule's naive timeline and keep the absolute bound."""
     m = _UNTIL_Z.search(text)
     if not m:
-        return text
-    stamp = m.group(1).split("=", 1)[1][:-1]
+        return text, None
+    stamp = m.group(2)
     dt = datetime.strptime(stamp, "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
-    local = zone.wall(dt).strftime("%Y%m%dT%H%M%S")
-    return text.replace(m.group(1), f"UNTIL={local}")
+    if anchor == "utc":
+        local = dt.strftime("%Y%m%dT%H%M%S")
+    else:
+        local = zone.wall(dt).strftime("%Y%m%dT%H%M%S")
+    return text[:m.start()] + f"UNTIL={local}" + text[m.end():], dt

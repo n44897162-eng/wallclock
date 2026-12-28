@@ -41,6 +41,7 @@ _UNSUPPORTED = {
 _BYDAY_RE = re.compile(r"^([+-]?\d{1,2})?([A-Z]{2})$")
 _MAX_CANDIDATES = 200_000
 _MAX_PERIODS = 400_000
+_MAX_INTERVAL = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -109,7 +110,7 @@ class RRule:
         if freq not in FREQS:
             raise SpecError(f"unknown FREQ={freq}")
 
-        interval = _pos_int(parts.get("INTERVAL", "1"), "INTERVAL")
+        interval = _pos_int(parts.get("INTERVAL", "1"), "INTERVAL", maximum=_MAX_INTERVAL)
         count = _pos_int(parts["COUNT"], "COUNT") if "COUNT" in parts else None
         until = _parse_until(parts["UNTIL"]) if "UNTIL" in parts else None
 
@@ -149,17 +150,38 @@ class RRule:
         )
 
     # -- expansion ---------------------------------------------------------
-    def iter_local(self, end: datetime) -> Iterator[datetime]:
-        """Yield recurrence ids (naive local datetimes) in ``[dtstart, end)``."""
+    def iter_local(self, end: datetime, start: datetime | None = None) -> Iterator[datetime]:
+        """Yield recurrence ids (naive local datetimes) in ``[max(dtstart, start), end)``."""
         if end <= self.dtstart:
             return
+        if start is not None and start < self.dtstart:
+            start = self.dtstart
+        if start is not None and start >= end:
+            return
+        if self.until is not None and start is not None and start > self.until:
+            return
         produced = 0
-        for anchor in self._anchors(end):
+        fast_forward = start is not None and start > self.dtstart
+        if fast_forward and self.count is not None:
+            if self._simple_arithmetic():
+                produced = self._count_before(start)
+                if produced >= self.count:
+                    return
+            else:
+                fast_forward = False
+        anchor_start = start if fast_forward else None
+        for anchor in self._anchors(end, start=anchor_start):
             cands = self._candidates(anchor)
             if self.bysetpos:
                 cands = _apply_setpos(cands, self.bysetpos)
             for dt in cands:
                 if dt < self.dtstart:
+                    continue
+                if start is not None and dt < start:
+                    if not fast_forward:
+                        produced += 1
+                        if self.count is not None and produced >= self.count:
+                            return
                     continue
                 if dt >= end:
                     return
@@ -174,11 +196,40 @@ class RRule:
         """Last recurrence id before ``bound`` for a finite rule (None if unbounded)."""
         if self.until is None and self.count is None:
             return None
-        if self.count is not None and self.count > 100_000:
+        upper = bound
+        if self.until is not None:
+            upper = min(upper, self.until + timedelta(seconds=1))
+        if upper <= self.dtstart:
             return None
-        last: datetime | None = None
-        for dt in self.iter_local(bound):
-            last = dt
+        if self._simple_arithmetic():
+            last = self._last_before(upper)
+            if last is None:
+                return None
+            if self.count is not None:
+                cap = self._nth_occurrence(self.count)
+                if cap is not None and cap < last:
+                    last = cap
+            return last
+        if self.count is None:
+            window = timedelta(days=2)
+            max_window = timedelta(days=366 * 100)
+            while window <= max_window:
+                last: datetime | None = None
+                try:
+                    for dt in self.iter_local(upper, start=upper - window):
+                        last = dt
+                except SpecError:
+                    return None
+                if last is not None:
+                    return last
+                window *= 2
+            return None
+        last = None
+        try:
+            for dt in self.iter_local(upper):
+                last = dt
+        except SpecError:
+            return None
         return last
 
     def take(self, end: datetime, limit: int = 1000) -> list[datetime]:
@@ -195,12 +246,15 @@ class RRule:
         minutes = sorted(self.byminute) if self.byminute else [self.dtstart.minute]
         return [(h, m) for h in hours for m in minutes]
 
-    def _anchors(self, end: datetime) -> Iterator[object]:
+    def _anchors(self, end: datetime, start: datetime | None = None) -> Iterator[object]:
         d0 = self.dtstart
         step = self.interval
         made = 0
         if self.freq == "YEARLY":
-            year, cap = d0.year, end.year + 1
+            year = d0.year
+            if start is not None and start.year > year:
+                year += ((start.year - year) // step) * step
+            cap = min(end.year + 1, 9999)
             while year <= cap:
                 yield year
                 year += step
@@ -209,7 +263,14 @@ class RRule:
                     raise SpecError("RRULE expands to too many periods; narrow the horizon")
         elif self.freq == "MONTHLY":
             y, m = d0.year, d0.month
-            while (y, m) <= (end.year, end.month + 1):
+            if start is not None:
+                diff = (start.year - y) * 12 + (start.month - m)
+                if diff > 0:
+                    total = (y * 12 + (m - 1)) + (diff // step) * step
+                    y, m = divmod(total, 12)
+                    m += 1
+            cap = (min(end.year, 9999), min(end.month + 1, 12))
+            while (y, m) <= cap:
                 yield (y, m)
                 m += step
                 y += (m - 1) // 12
@@ -219,31 +280,142 @@ class RRule:
                     raise SpecError("RRULE expands to too many periods; narrow the horizon")
         elif self.freq == "WEEKLY":
             d = _week_start(d0.date(), self.wkst)
-            cap = end.date() + timedelta(days=7)
+            if start is not None:
+                weeks = (start.date() - d).days // 7
+                if weeks > 0:
+                    try:
+                        d += timedelta(days=7 * step * (weeks // step))
+                    except OverflowError:
+                        raise SpecError("RRULE interval overflows the supported date range") from None
+            cap = _add_days(end.date(), 7)
             while d <= cap:
                 yield d
-                d += timedelta(days=7 * step)
+                try:
+                    d += timedelta(days=7 * step)
+                except OverflowError:
+                    raise SpecError("RRULE interval overflows the supported date range") from None
                 made += 1
                 if made > _MAX_PERIODS:
                     raise SpecError("RRULE expands to too many periods; narrow the horizon")
         elif self.freq == "DAILY":
             d = d0.date()
-            cap = end.date() + timedelta(days=1)
+            if start is not None:
+                days = (start.date() - d).days
+                if days > 0:
+                    try:
+                        d += timedelta(days=step * (days // step))
+                    except OverflowError:
+                        raise SpecError("RRULE interval overflows the supported date range") from None
+            cap = _add_days(end.date(), 1)
             while d <= cap:
                 yield d
-                d += timedelta(days=step)
+                try:
+                    d += timedelta(days=step)
+                except OverflowError:
+                    raise SpecError("RRULE interval overflows the supported date range") from None
                 made += 1
                 if made > _MAX_PERIODS:
                     raise SpecError("RRULE expands to too many periods; narrow the horizon")
         else:  # HOURLY
             dt = d0.replace(minute=0)
-            cap = end + timedelta(hours=1)
+            if start is not None and start > dt:
+                hours = int((start - dt).total_seconds() // 3600)
+                try:
+                    dt += timedelta(hours=step * (hours // step))
+                except OverflowError:
+                    raise SpecError("RRULE interval overflows the supported date range") from None
+            cap = _add_hours(end, 1)
             while dt <= cap:
                 yield dt
-                dt += timedelta(hours=step)
+                try:
+                    dt += timedelta(hours=step)
+                except OverflowError:
+                    raise SpecError("RRULE interval overflows the supported date range") from None
                 made += 1
                 if made > _MAX_PERIODS:
                     raise SpecError("RRULE expands to too many periods; narrow the horizon")
+
+    def _simple_arithmetic(self) -> bool:
+        if self.bysetpos:
+            return False
+        if self.freq == "HOURLY":
+            return not (self.bymonth or self.bymonthday or self.byday or self.byhour)
+        if self.freq == "DAILY":
+            return not (self.bymonth or self.bymonthday or self.byday)
+        if self.freq == "WEEKLY":
+            return not self.bymonth
+        return False
+
+    def _period_anchor(self, k: int):
+        if self.freq == "HOURLY":
+            return self.dtstart.replace(minute=0) + timedelta(hours=k * self.interval)
+        if self.freq == "DAILY":
+            return self.dtstart.date() + timedelta(days=k * self.interval)
+        if self.freq == "WEEKLY":
+            return _week_start(self.dtstart.date(), self.wkst) + timedelta(days=7 * k * self.interval)
+        raise AssertionError(self.freq)
+
+    def _first_candidates(self) -> list[datetime]:
+        return [dt for dt in self._candidates(self._period_anchor(0)) if dt >= self.dtstart]
+
+    def _period_index(self, when: datetime) -> int:
+        if self.freq == "HOURLY":
+            base = self.dtstart.replace(minute=0)
+            return int((when - base).total_seconds() // (3600 * self.interval))
+        if self.freq == "DAILY":
+            return (when.date() - self.dtstart.date()).days // self.interval
+        if self.freq == "WEEKLY":
+            base = _week_start(self.dtstart.date(), self.wkst)
+            return ((when.date() - base).days // 7) // self.interval
+        raise AssertionError(self.freq)
+
+    def _count_before(self, start: datetime) -> int:
+        if start <= self.dtstart:
+            return 0
+        first = self._first_candidates()
+        first_before = sum(1 for dt in first if dt < start)
+        k = self._period_index(start)
+        if k <= 0:
+            return first_before
+        per_period = len(self._candidates(self._period_anchor(1)))
+        total = first_before + (k - 1) * per_period
+        total += sum(1 for dt in self._candidates(self._period_anchor(k)) if dt < start)
+        return total
+
+    def _last_before(self, upper: datetime) -> datetime | None:
+        if upper <= self.dtstart:
+            return None
+        k = self._period_index(upper)
+        while k >= 0:
+            cands = self._first_candidates() if k == 0 else self._candidates(self._period_anchor(k))
+            eligible = [dt for dt in cands if dt < upper]
+            if eligible:
+                return max(eligible)
+            k -= 1
+        return None
+
+    def _nth_occurrence(self, n: int) -> datetime | None:
+        if n < 1:
+            return None
+        first = self._first_candidates()
+        if n <= len(first):
+            return first[n - 1]
+        try:
+            per_period = len(self._candidates(self._period_anchor(1)))
+        except (OverflowError, ValueError):
+            return None
+        if per_period <= 0:
+            return None
+        r = n - len(first)
+        k = (r - 1) // per_period + 1
+        pos = (r - 1) % per_period
+        try:
+            cands = self._candidates(self._period_anchor(k))
+        except (OverflowError, ValueError):
+            return None
+        if pos >= len(cands):
+            return None
+        return cands[pos]
 
     def _candidates(self, anchor: object) -> list[datetime]:
         dates: list[date] = []
@@ -264,11 +436,11 @@ class RRule:
                         if d is not None:
                             dates.append(d)
             elif self.byday:
-                for m in months:
-                    if self.bymonth:
+                if self.bymonth:
+                    for m in months:
                         dates.extend(_byday_in_month(year, m, self.byday))
-                    else:
-                        dates.extend(_byday_in_year(year, self.byday))
+                else:
+                    dates.extend(_byday_in_year(year, self.byday))
             else:
                 for m in months:
                     d = _resolve_day(year, m, self.dtstart.day)
@@ -414,13 +586,15 @@ class RRule:
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
-def _pos_int(text: str, name: str) -> int:
+def _pos_int(text: str, name: str, maximum: int | None = None) -> int:
     try:
         v = int(text)
     except ValueError:
         raise SpecError(f"{name} must be an integer, got {text!r}") from None
     if v < 1:
         raise SpecError(f"{name} must be >= 1, got {v}")
+    if maximum is not None and v > maximum:
+        raise SpecError(f"{name} must be <= {maximum}, got {v}")
     return v
 
 
@@ -484,13 +658,33 @@ def _parse_until(text: str) -> datetime:
         except ValueError:
             pass
     try:
-        return datetime.fromisoformat(raw)
+        dt = datetime.fromisoformat(raw)
     except ValueError:
         raise SpecError(f"bad UNTIL {text!r}") from None
+    if dt.tzinfo is not None:
+        raise SpecError(
+            "UNTIL must be a naive local datetime or a UTC 'Z' timestamp; "
+            "numeric UTC offsets are not supported"
+        )
+    return dt
 
 
 def _week_start(d: date, wkst: int) -> date:
     return d - timedelta(days=(d.weekday() - wkst) % 7)
+
+
+def _add_days(d: date, days: int) -> date:
+    try:
+        return d + timedelta(days=days)
+    except OverflowError:
+        return date.max if days > 0 else date.min
+
+
+def _add_hours(dt: datetime, hours: int) -> datetime:
+    try:
+        return dt + timedelta(hours=hours)
+    except OverflowError:
+        return datetime.max if hours > 0 else datetime.min
 
 
 def _month_len(year: int, month: int) -> int:

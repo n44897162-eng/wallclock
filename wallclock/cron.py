@@ -157,7 +157,7 @@ class Cron:
         star = {}
         for (name, lo, hi, names), part in zip(_FIELDS, parts):
             parsed[name] = _parse_field(part, name, lo, hi, names)
-            star[name] = part.startswith("*")
+            star[name] = any(item.strip().startswith("*") for item in part.split(","))
         return cls(
             expr=text,
             minute=parsed["minute"],
@@ -211,19 +211,24 @@ class Cron:
 
     # -- presentation ------------------------------------------------------
     def describe(self) -> str:
-        minutes = " ".join(_rng(self.minute, 0))
-        hours = " ".join(_rng(self.hour, 0))
-        dom = " ".join(_rng(self.dom, 0))
-        month = " ".join(_rng(self.month, 0))
-        dow = " ".join(_rng(self.dow, 0))
-        return f"cron {minutes} {hours} {dom} {month} {dow}".replace("  ", " ").strip()
+        return (
+            f"cron {_rng(self.minute, 0, 59)} {_rng(self.hour, 0, 23)} "
+            f"{_rng(self.dom, 1, 31)} {_rng(self.month, 1, 12)} {_rng(self.dow, 0, 6)}"
+        )
 
     def __str__(self) -> str:  # pragma: no cover - cosmetic
         return f"Cron({self.expr!r})"
 
 
-def _rng(values: Iterable[int], pad: int) -> list[str]:
-    return [str(v).zfill(pad) if pad else str(v) for v in sorted(values)] if len(values) <= 8 else ["*"]
+def _rng(values: Iterable[int], lo: int, hi: int) -> str:
+    vals = sorted(set(values))
+    if vals == list(range(lo, hi + 1)):
+        return "*"
+    if len(vals) == 1:
+        return str(vals[0])
+    if vals == list(range(vals[0], vals[-1] + 1)):
+        return f"{vals[0]}-{vals[-1]}"
+    return ",".join(str(v) for v in vals)
 
 
 def parse_cron(expr: str) -> Cron:

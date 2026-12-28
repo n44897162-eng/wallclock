@@ -22,6 +22,7 @@ Two families of output:
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -49,9 +50,19 @@ _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "y": 36
 def parse_duration(text: str | int | float) -> timedelta:
     """``26h``, ``1d2h``, ``90m``, ``45s`` ... -> timedelta."""
     if isinstance(text, timedelta):
+        if text < timedelta(0):
+            raise SpecError("duration must be >= 0")
         return text
+    if isinstance(text, bool):
+        raise SpecError(f"bad duration {text!r} (use e.g. 26h, 1d2h, 90m)")
     if isinstance(text, (int, float)):
-        return timedelta(seconds=float(text))
+        value = float(text)
+        if not math.isfinite(value) or value < 0:
+            raise SpecError(f"bad duration {text!r} (must be a finite number >= 0)")
+        try:
+            return timedelta(seconds=value)
+        except (OverflowError, ValueError):
+            raise SpecError(f"bad duration {text!r} (out of range)") from None
     raw = str(text).strip().lower().replace(" ", "")
     if not raw:
         raise SpecError("empty duration")
@@ -62,9 +73,12 @@ def parse_duration(text: str | int | float) -> timedelta:
             raise SpecError(f"bad duration {text!r} (use e.g. 26h, 1d2h, 90m)")
         total += float(m.group(1)) * _UNIT_SECONDS[m.group(2)]
         pos = m.end()
-    if pos != len(raw) or total < 0:
+    if pos != len(raw):
         raise SpecError(f"bad duration {text!r} (use e.g. 26h, 1d2h, 90m)")
-    return timedelta(seconds=total)
+    try:
+        return timedelta(seconds=total)
+    except (OverflowError, ValueError):
+        raise SpecError(f"bad duration {text!r} (out of range)") from None
 
 
 def format_duration(delta: timedelta) -> str:
@@ -147,6 +161,8 @@ class Simulation:
     skipped: list[datetime]  # wall-clock occurrences that produced no instant
     recurrences: int
     transitions: list[Transition]
+    prev_firing: Firing | None = None
+    next_firing: Firing | None = None
 
     @property
     def zone(self) -> Zone:
@@ -159,6 +175,7 @@ class Report:
     contracts: list["Contract"]
     findings: list[Finding]
     tzdata: str | None = None
+    repairs: list = field(default_factory=list)
 
     @property
     def schedule(self) -> Schedule:
@@ -195,6 +212,7 @@ class Report:
             },
             "contracts": [c.describe() for c in self.contracts],
             "findings": [f.to_dict() for f in self.findings],
+            "repairs": [r.to_dict() for r in self.repairs],
         }
 
     def summary(self) -> str:
@@ -233,7 +251,18 @@ class MaxGap(Contract):
 
     def check(self, sim: Simulation) -> list[Finding]:
         out: list[Finding] = []
-        for a, b in zip(sim.firings, sim.firings[1:]):
+        prev = sim.prev_firing
+        next_ = sim.next_firing
+        if prev is None:
+            prev = _find_prev_firing(sim.schedule, sim.lo)
+        if next_ is None:
+            next_ = _find_next_firing(sim.schedule, sim.hi)
+        sequence = (
+            ([prev] if prev is not None else [])
+            + list(sim.firings)
+            + ([next_] if next_ is not None else [])
+        )
+        for a, b in zip(sequence, sequence[1:]):
             gap = b.utc - a.utc
             if gap > self.limit:
                 out.append(
@@ -324,7 +353,8 @@ class MaxPerDay(Contract):
     def check(self, sim: Simulation) -> list[Finding]:
         counts = Counter(f.effective_local.date() for f in sim.firings)
         out: list[Finding] = []
-        for day, n in sorted(counts.items()):
+        for day in full_days(sim):
+            n = counts[day]
             if n > self.maximum:
                 out.append(
                     Finding(
@@ -507,33 +537,88 @@ def simulate(
         raise HorizonError("verification window is empty")
     local_lo = schedule.zone.wall(lo)
     local_hi = schedule.zone.wall(hi)
+    if schedule.anchor == "utc":
+        rec_lo = lo.replace(tzinfo=None)
+        rec_hi = hi.replace(tzinfo=None)
+    else:
+        rec_lo, rec_hi = local_lo, local_hi
     firings: list[Firing] = []
     skipped: list[datetime] = []
     recurrences = 0
+    prev_firing: Firing | None = None
+    next_firing: Firing | None = None
     for seq, local, resolutions in schedule.expand(lo, hi):
-        recurrences += 1
         kept = [r for r in resolutions if lo <= r.utc < hi]
+        if rec_lo <= local < rec_hi or kept:
+            recurrences += 1
         if len(firings) + len(kept) > max_firings:
             raise HorizonError(
                 f"window produces more than {max_firings:,} runs; narrow the window "
                 f"or use a coarser schedule"
             )
         for res in kept:
-            firings.append(
-                Firing(
-                    utc=res.utc,
-                    local=res.local,
-                    effective_local=schedule.zone.wall(res.utc),
-                    kind=res.kind,
-                    offset=res.offset,
-                    sequence=seq,
-                )
-            )
-        if not resolutions and local_lo <= local < local_hi:
+            firings.append(_make_firing(schedule, seq, res))
+        for res in resolutions:
+            if res.utc < lo:
+                if prev_firing is None or res.utc > prev_firing.utc:
+                    prev_firing = _make_firing(schedule, seq, res)
+            elif res.utc >= hi:
+                if next_firing is None or res.utc < next_firing.utc:
+                    next_firing = _make_firing(schedule, seq, res)
+        if not resolutions and rec_lo <= local < rec_hi:
             skipped.append(local)
     firings.sort(key=lambda f: (f.utc, f.sequence))
     transitions = schedule.zone.transitions(lo - timedelta(days=2), hi + timedelta(days=2))
-    return Simulation(schedule, lo, hi, firings, skipped, recurrences, transitions)
+    return Simulation(schedule, lo, hi, firings, skipped, recurrences, transitions,
+                      prev_firing, next_firing)
+
+
+def _make_firing(schedule: Schedule, seq: int, res) -> Firing:
+    return Firing(
+        utc=res.utc,
+        local=res.local,
+        effective_local=schedule.zone.wall(res.utc),
+        kind=res.kind,
+        offset=res.offset,
+        sequence=seq,
+    )
+
+
+_MAX_BOUNDARY_SPAN = timedelta(days=366 * 400)
+
+
+def _find_prev_firing(schedule: Schedule, lo: datetime) -> Firing | None:
+    context = timedelta(days=2)
+    while context <= _MAX_BOUNDARY_SPAN:
+        prev: Firing | None = None
+        try:
+            for seq, _local, resolutions in schedule.expand(lo - context, lo):
+                for res in resolutions:
+                    if res.utc < lo and (prev is None or res.utc > prev.utc):
+                        prev = _make_firing(schedule, seq, res)
+        except (OverflowError, SpecError):
+            return prev
+        if prev is not None:
+            return prev
+        context *= 2
+    return None
+
+
+def _find_next_firing(schedule: Schedule, hi: datetime) -> Firing | None:
+    context = timedelta(days=2)
+    while context <= _MAX_BOUNDARY_SPAN:
+        nxt: Firing | None = None
+        try:
+            for seq, _local, resolutions in schedule.expand(hi, hi + context):
+                for res in resolutions:
+                    if res.utc >= hi and (nxt is None or res.utc < nxt.utc):
+                        nxt = _make_firing(schedule, seq, res)
+        except (OverflowError, SpecError):
+            return nxt
+        if nxt is not None:
+            return nxt
+        context *= 2
+    return None
 
 
 def _active_dates(sim: Simulation) -> tuple[date | None, date | None]:
@@ -541,8 +626,16 @@ def _active_dates(sim: Simulation) -> tuple[date | None, date | None]:
     rule = sim.schedule.rrule
     if rule is None:
         return None, None
+    if sim.schedule.anchor == "utc":
+        first = sim.zone.wall(rule.dtstart.replace(tzinfo=UTC)).date()
+        last: date | None = None
+        if rule.until is not None or rule.count is not None:
+            end = rule.last_local(sim.hi.replace(tzinfo=None) + timedelta(days=2))
+            if end is not None:
+                last = sim.zone.wall(end.replace(tzinfo=UTC)).date()
+        return first, last
     first = rule.dtstart.date()
-    last: date | None = None
+    last = None
     if rule.until is not None or rule.count is not None:
         end = rule.last_local(sim.zone.wall(sim.hi) + timedelta(days=2))
         if end is not None:
@@ -776,15 +869,17 @@ def horizon(zone: str, start: str, end: str) -> tuple[datetime, datetime]:
         if isinstance(value, date):
             value = value.isoformat()
         text = str(value).strip()
-        if text.endswith("Z"):
-            return datetime.fromisoformat(text[:-1] + "+00:00").astimezone(UTC)
-        dt = datetime.fromisoformat(text)
+        try:
+            if text.endswith("Z"):
+                return datetime.fromisoformat(text[:-1] + "+00:00").astimezone(UTC)
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            raise HorizonError(
+                f"bad date/time {value!r} (use ISO 8601, e.g. 2026-01-01)"
+            ) from None
         if dt.tzinfo is not None:
             return dt.astimezone(UTC)
-        if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
-            local = dt
-        else:
-            local = dt
+        local = dt
         resolutions = z.resolve(local, _clamp_policy())
         return resolutions[0].utc
 
@@ -806,6 +901,8 @@ def _aware(dt: datetime) -> datetime:
 
 
 def _positive_int(value, name: str) -> int:
+    if isinstance(value, bool):
+        raise SpecError(f"{name} must be an integer")
     try:
         v = int(value)
     except (TypeError, ValueError):

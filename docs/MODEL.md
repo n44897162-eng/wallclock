@@ -66,7 +66,7 @@ A contract is a predicate on `F(W)` and the local calendar it lands in:
 max_gap(d)      ∀ consecutive u_i, u_{i+1} ∈ F(W).  u_{i+1} - u_i ≤ d
 local_window(s,e)  ∀ u ∈ F(W).  s ≤ time_of_day(wall_z(u)) < e
 min_per_day(n)  ∀ fully covered local dates D.  |{u ∈ F(W) : wall_z(u) ∈ D}| ≥ n
-max_per_day(n)  ∀ local dates D.  |{u ∈ F(W) : wall_z(u) ∈ D}| ≤ n
+max_per_day(n)  ∀ fully covered local dates D.  |{u ∈ F(W) : wall_z(u) ∈ D}| ≤ n
 max_drift(d)    ∀ u ∈ F(W).  |wall_z(u) - requested_local(u)| ≤ d
 ```
 
