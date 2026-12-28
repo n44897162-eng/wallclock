@@ -15,6 +15,7 @@ Exit codes: 0 = contracts hold, 1 = a contract is violated, 2 = bad input.
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import sys
 from datetime import date, datetime, time, timedelta, timezone
@@ -177,19 +178,20 @@ def cmd_check(args: argparse.Namespace) -> int:
     lo, hi = _window(args, schedule.zone.name, config.get("window"))
     contracts = _contracts_from(args, config.get("contracts"))
     report = verify(schedule, contracts, lo, hi)
-    _emit_report(report, args)
     if getattr(args, "repair", False) and not report.ok:
-        fixes = repair_schedule(schedule, contracts, lo, hi)
-        _print_repairs(fixes)
+        report.repairs = repair_schedule(schedule, contracts, lo, hi)
+    _emit_report(report, args)
     return _exit_for(report, getattr(args, "fail_on", "error"))
 
 
 def cmd_sim(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise WallclockError("--limit must be >= 0")
     schedule = _schedule_from(None, args)
     lo, hi = _window(args, schedule.zone.name, None)
     firings = schedule.fire(lo, hi, limit=1_000_000)
     if args.ics:
-        Path(args.ics).write_text(render_ics(firings, schedule, name="wallclock", limit=5000), encoding="utf-8")
+        _write(render_ics(firings, schedule, name="wallclock", limit=5000), args.ics)
     if args.format == "json":
         payload = {
             "schedule": schedule.describe(),
@@ -265,22 +267,14 @@ def cmd_repair(args: argparse.Namespace) -> int:
     base = verify(schedule, contracts, lo, hi)
     fixes = repair_schedule(schedule, contracts, lo, hi)
     if args.format == "json":
-        text = json.dumps(
-            {
-                "original": base.to_dict(),
-                "candidates": [
-                    {"description": f.description, "cost": f.cost, "ok": f.ok,
-                     "errors": f.errors, "schedule": f.schedule.to_dict()}
-                    for f in fixes
-                ],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        _write(text + "\n", args.out)
+        payload = {
+            "original": {k: v for k, v in base.to_dict().items() if k != "repairs"},
+            "candidates": [f.to_dict() for f in fixes],
+        }
+        _write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", args.out)
         return 0 if base.ok else 1
+    base.repairs = fixes
     _emit_report(base, args)
-    _print_repairs(fixes)
     return 0 if base.ok else 1
 
 
@@ -315,15 +309,21 @@ def cmd_scan(args: argparse.Namespace) -> int:
         except WallclockError:
             continue
         sim = simulate(schedule, lo, hi)
-        issues = [finding for contract in contracts for finding in contract.check(sim)]
-        if sim.skipped or issues:
+        violations = 0
+        first = None
+        for contract in contracts:
+            found = contract.check(sim)
+            violations += len(found)
+            if first is None and found:
+                first = found[0].message
+        if sim.skipped or violations:
             rows.append(
                 {
                     "zone": name,
                     "runs": len(sim.firings),
                     "skipped": len(sim.skipped),
-                    "violations": len(issues),
-                    "first": issues[0].message if issues else None,
+                    "violations": violations,
+                    "first": first,
                 }
             )
     rows.sort(key=lambda row: (-row["violations"], -row["skipped"], row["zone"]))
@@ -380,25 +380,43 @@ def cmd_demo(args: argparse.Namespace) -> int:
 def _load_config(args: argparse.Namespace) -> dict:
     if getattr(args, "spec", None):
         try:
-            return json.loads(args.spec)
+            loaded = json.loads(args.spec)
         except json.JSONDecodeError as exc:
             raise WallclockError(f"--spec is not valid JSON: {exc}") from None
+        if not isinstance(loaded, dict):
+            raise WallclockError("--spec must be a JSON object")
+        return loaded
     path = getattr(args, "config", None)
     if not path:
         return {}
     p = Path(path)
     if not p.exists():
         raise WallclockError(f"config file not found: {path}")
-    text = p.read_text(encoding="utf-8")
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise WallclockError(f"cannot read config file {path}: {exc}") from None
     if p.suffix == ".json":
-        return json.loads(text)
+        try:
+            loaded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise WallclockError(f"config file is not valid JSON: {exc}") from None
+        if not isinstance(loaded, dict):
+            raise WallclockError("config file must contain a JSON object")
+        return loaded
     try:
         import yaml  # type: ignore
-
-        loaded = yaml.safe_load(text)
     except ImportError:
         raise WallclockError("YAML config needs PyYAML; use a .json config instead") from None
-    return loaded or {}
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise WallclockError(f"config file is not valid YAML: {exc}") from None
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise WallclockError("config file must contain a mapping")
+    return loaded
 
 
 def _schedule_from(config_spec: dict | None, args: argparse.Namespace) -> Schedule:
@@ -428,12 +446,29 @@ def _policy(args: argparse.Namespace) -> Policy:
 
 
 def _window(args: argparse.Namespace, zone: str, config_window: dict | None) -> tuple[datetime, datetime]:
+    if config_window is not None and not isinstance(config_window, dict):
+        raise WallclockError("window must be a mapping with 'from' and/or 'to'")
     start = getattr(args, "from_", None) or (config_window or {}).get("from")
     end = getattr(args, "to", None) or (config_window or {}).get("to")
-    months = getattr(args, "months", 12) or 12
+    months = getattr(args, "months", 12)
+    if months is None:
+        months = 12
+    if isinstance(months, bool) or not isinstance(months, int) or not (1 <= months <= 1200):
+        raise WallclockError("--months must be an integer between 1 and 1200")
     start = _text(start) if start else get_zone(zone).today().isoformat()
     if not end:
-        end = _add_months(date.fromisoformat(start[:10]), months).isoformat()
+        try:
+            start_date = date.fromisoformat(start[:10])
+        except ValueError:
+            raise WallclockError(
+                f"bad window start {start!r} (use ISO 8601, e.g. 2026-01-01)"
+            ) from None
+        try:
+            end = _add_months(start_date, months).isoformat()
+        except (ValueError, OverflowError):
+            raise WallclockError(
+                f"window end out of range for start {start!r} and {months} months"
+            ) from None
     return horizon(zone, start, _text(end))
 
 
@@ -448,17 +483,15 @@ def _text(value) -> str:
 def _add_months(day: date, months: int) -> date:
     year = day.year + (day.month - 1 + months) // 12
     month = (day.month - 1 + months) % 12 + 1
-    # clamp to the last valid day of the target month
-    while True:
-        try:
-            return date(year, month, day.day)
-        except ValueError:
-            day = day.replace(day=day.day - 1)
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last))
 
 
 def _contracts_from(args: argparse.Namespace, config_contracts) -> list:
     out: list = []
-    if config_contracts:
+    if config_contracts is not None:
+        if not isinstance(config_contracts, list):
+            raise WallclockError("contracts must be a list")
         out.extend(config_contracts)
     if getattr(args, "max_gap", None):
         out.append({"max_gap": args.max_gap})
@@ -498,7 +531,7 @@ def _emit_report(report, args: argparse.Namespace) -> None:
         text = render_text(report)
     _write(text + "\n", args.out)
     if getattr(args, "ics", None):
-        Path(args.ics).write_text(render_ics(report.simulation.firings, report.schedule), encoding="utf-8")
+        _write(render_ics(report.simulation.firings, report.schedule), args.ics)
 
 
 def _exit_for(report, mode: str) -> int:
@@ -518,23 +551,12 @@ def _diff_exit(args: argparse.Namespace, result) -> int:
     return 1 if (result.report_a.ok and not result.report_b.ok) else 0
 
 
-def _print_repairs(fixes) -> None:
-    passing = [f for f in fixes if f.ok]
-    print()
-    if not passing:
-        print("no repair found inside the search space; the closest candidates still fail:")
-        for f in fixes[:3]:
-            print(f"  [{f.cost}] {f.description} -> {f.errors} error(s)")
-        return
-    print(f"verified repairs ({len(passing)}):")
-    for f in passing[:5]:
-        print(f"  [{f.cost}] {f.description}")
-        print(f"        -> {f.schedule.describe()}")
-
-
 def _write(text: str, path: str | None) -> None:
     if path:
-        Path(path).write_text(text, encoding="utf-8")
+        try:
+            Path(path).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise WallclockError(f"cannot write {path}: {exc}") from None
     else:
         sys.stdout.write(text)
 
@@ -553,4 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except json.JSONDecodeError as exc:
         print(f"wallclock: bad JSON: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"wallclock: {exc}", file=sys.stderr)
         return 2

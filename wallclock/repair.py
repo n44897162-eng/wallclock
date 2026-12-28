@@ -45,6 +45,16 @@ class Repair:
     def errors(self) -> int:
         return len(self.report.errors)
 
+    def to_dict(self) -> dict:
+        return {
+            "description": self.description,
+            "cost": self.cost,
+            "ok": self.ok,
+            "errors": self.errors,
+            "schedule": self.schedule.to_dict(),
+            "schedule_text": self.schedule.describe(),
+        }
+
 
 def repair(
     schedule: Schedule,
@@ -70,10 +80,8 @@ def repair(
         seen.add(key)
         report = verify(candidate, parsed, lo, hi)
         out.append(Repair(description, cost, candidate, report))
-        if len(out) >= max_candidates:
-            break
     out.sort(key=lambda r: (not r.ok, r.errors, r.cost, r.description))
-    return out
+    return out[:max_candidates]
 
 
 def _candidates(

@@ -39,7 +39,7 @@ from typing import Iterable, Sequence
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .errors import SpecError, ZoneError
+from .errors import HorizonError, SpecError, ZoneError
 
 UTC = timezone.utc
 SECOND = timedelta(seconds=1)
@@ -54,6 +54,7 @@ _TZDATA_CANDIDATES = (
     "/usr/lib/zoneinfo/tzdata.zi",
     "/usr/share/lib/zoneinfo/tzdata.zi",
 )
+_MAX_SCAN_SPAN = timedelta(days=366 * 400)
 
 
 @dataclass(frozen=True)
@@ -186,7 +187,11 @@ class Zone:
             raise SpecError("transitions() needs lo < hi")
         if step < timedelta(seconds=1):
             raise SpecError("transitions() step must be >= 1 second")
-        return _scan(self.name, lo, hi, int(step.total_seconds()))
+        if hi - lo > _MAX_SCAN_SPAN:
+            raise HorizonError(
+                f"transition scan span exceeds {_MAX_SCAN_SPAN.days} days; narrow the window"
+            )
+        return list(_scan(self.name, lo, hi, int(step.total_seconds())))
 
     def transition_near(
         self, instant: datetime, lookback: timedelta = timedelta(days=400)
@@ -284,7 +289,7 @@ def _zone_cache(name: str) -> Zone:
 # internals
 # ---------------------------------------------------------------------------
 @functools.lru_cache(maxsize=512)
-def _scan(name: str, lo: datetime, hi: datetime, step_seconds: int) -> list[Transition]:
+def _scan(name: str, lo: datetime, hi: datetime, step_seconds: int) -> tuple[Transition, ...]:
     zone = ZoneInfo(name)
     step = timedelta(seconds=step_seconds)
 
@@ -306,12 +311,11 @@ def _scan(name: str, lo: datetime, hi: datetime, step_seconds: int) -> list[Tran
                     a = mid
                 else:
                     b = mid
-            out.append(Transition(b, cur, offset(b)))
-            cur = offset(b)
+            if b < hi:
+                out.append(Transition(b, cur, offset(b)))
+                cur = offset(b)
         t = nxt
-        if t - lo > timedelta(days=366 * 40):  # absolute safety valve
-            break
-    return out
+    return tuple(out)
 
 
 def _first_instant_with_offset(zone: Zone, lo: datetime, hi: datetime, want: timedelta) -> datetime:
@@ -326,6 +330,11 @@ def _first_instant_with_offset(zone: Zone, lo: datetime, hi: datetime, want: tim
     return b
 
 
+def _parse_tzdata_version(head: str) -> str | None:
+    m = re.search(r"version\s+([0-9]{4}[a-z]+)", head, re.I)
+    return m.group(1) if m else None
+
+
 def tzdata_version() -> str | None:
     """Version string of the host tzdata, for reproducibility footers."""
     for path in _TZDATA_CANDIDATES:
@@ -336,9 +345,20 @@ def tzdata_version() -> str | None:
             head = p.read_text(errors="replace")[:400]
         except OSError:  # pragma: no cover - unreadable system file
             continue
-        m = re.search(r"version\s+([0-9]{4}[a-z]+)", head, re.I)
-        if m:
-            return m.group(1)
+        version = _parse_tzdata_version(head)
+        if version:
+            return version
+    try:
+        from importlib import resources
+
+        resource = resources.files("tzdata") / "zoneinfo" / "tzdata.zi"
+        if resource.is_file():
+            head = resource.read_text(encoding="utf-8", errors="replace")[:400]
+            version = _parse_tzdata_version(head)
+            if version:
+                return version
+    except (ImportError, ModuleNotFoundError, OSError, AttributeError):
+        pass
     return None
 
 

@@ -78,8 +78,9 @@ _ENTRIES: tuple[Entry, ...] = (
     Entry(
         "max_per_day",
         "contract",
-        "at most N runs on any local date",
-        "The natural way to catch a job that runs twice when the clock falls back.",
+        "at most N runs on any fully covered local date",
+        "The natural way to catch a job that runs twice when the clock falls back. "
+        "Only dates fully inside the window are judged, matching min_per_day.",
         "wallclock check --cron '30 2 * * *' --tz Europe/Berlin --ambiguous both "
         "--from 2026-10-20 --to 2026-11-01 --max-per-day 1",
     ),

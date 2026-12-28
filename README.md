@@ -12,7 +12,7 @@ Your scheduler does something in those moments — and nobody checks what.
 `wallclock` simulates a schedule exactly, then *exhaustively* checks contracts
 such as "never more than 26 hours between runs" or "every run happens between
 08:00 and 10:00 local", over a window you choose. Every violation comes with the
-instant that proves it. Repairs are re-verified by the same checker.
+instant or date that proves it. Repairs are re-verified by the same checker.
 
 ```console
 $ wallclock check --cron '30 2 * * *' --tz Europe/Berlin \
@@ -309,7 +309,7 @@ wallclock/repair.py    verified repair synthesis
 wallclock/report.py    text / markdown / JSON / self-contained HTML timeline / .ics
 wallclock/explain.py   the definition behind every contract and finding code
 wallclock/cli.py       the `wallclock` command
-tests/                 190 tests, including the differential oracles
+tests/                 284 tests, including the differential oracles
 scripts/bench.py       the benchmark table above
 docs/MODEL.md          formal model, scope of the guarantee, assumptions
 ```

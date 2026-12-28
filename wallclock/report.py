@@ -57,24 +57,47 @@ def render_text(report: Report, max_findings: int = 40) -> str:
     lines.append("")
     if not report.findings:
         lines.append("no findings: every contract holds for every run in the window.")
-        return "\n".join(lines)
-    hint = "hint: `wallclock explain <code>` explains what a code means."
-    shown = 0
-    for sev in ("error", "warning", "info"):
-        group = [f for f in report.findings if f.severity == sev]
-        if not group:
-            continue
-        lines.append(f"--- {sev.upper()} ({len(group)}) ---")
-        for f in group:
-            if shown >= max_findings:
-                lines.append(f"... {len(report.findings) - shown} more finding(s); use --format json for everything")
-                return "\n".join(lines)
-            when = f" [{_iso(f.at)}]" if f.at else ""
-            lines.append(f"{f.code}{when}: {f.message}")
-            shown += 1
+    else:
+        hint = "hint: `wallclock explain <code>` explains what a code means."
+        shown = 0
+        truncated = False
+        for sev in ("error", "warning", "info"):
+            group = [f for f in report.findings if f.severity == sev]
+            if not group:
+                continue
+            lines.append(f"--- {sev.upper()} ({len(group)}) ---")
+            for f in group:
+                if shown >= max_findings:
+                    lines.append(f"... {len(report.findings) - shown} more finding(s); use --format json for everything")
+                    truncated = True
+                    break
+                when = f" [{_iso(f.at)}]" if f.at else ""
+                lines.append(f"{f.code}{when}: {f.message}")
+                shown += 1
+            if truncated:
+                break
+            lines.append("")
+        if not truncated:
+            lines.append(hint)
+    if report.repairs:
         lines.append("")
-    lines.append(hint)
+        lines.extend(_render_repairs_text(report.repairs))
     return "\n".join(lines)
+
+
+def _render_repairs_text(repairs) -> list[str]:
+    passing = [r for r in repairs if r.ok]
+    lines: list[str] = []
+    if not passing:
+        lines.append("no repair found inside the search space; the closest candidates still fail:")
+        for r in repairs[:3]:
+            lines.append(f"  [{r.cost}] {r.description} -> {r.errors} error(s)")
+        return lines
+    lines.append(f"verified repairs ({len(passing)}):")
+    for r in passing[:5]:
+        lines.append(f"  [{r.cost}] {r.description}")
+        lines.append(f"        -> {r.schedule.describe()}")
+    return lines
 
 
 def render_json(report: Report, indent: int = 2) -> str:
@@ -109,11 +132,26 @@ def render_markdown(report: Report, max_findings: int = 50) -> str:
             lines.append(f"| | | ... {extra} more; use `--format json` for everything |")
     else:
         lines.append("| - | - | no findings: every contract holds for every run in the window |")
+    if report.repairs:
+        passing = [r for r in report.repairs if r.ok]
+        lines += ["", "## Repairs", ""]
+        if passing:
+            lines.append(f"verified repairs ({len(passing)}):")
+            for r in passing[:5]:
+                lines.append(
+                    f"- [{r.cost}] {_md_cell(r.description)} -> {_md_cell(r.schedule.describe())}"
+                )
+        else:
+            lines.append("no repair found inside the search space; the closest candidates still fail:")
+            for r in report.repairs[:3]:
+                lines.append(f"- [{r.cost}] {_md_cell(r.description)} -> {r.errors} error(s)")
     lines += ["", "_Exhaustive over the window. `wallclock explain <code>` explains a code._"]
     return "\n".join(lines)
 
 
 def _md_cell(text: str) -> str:
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("`", "\\`")
     return text.replace("|", "\\|").replace("\n", " ")
 
 
@@ -148,6 +186,29 @@ def render_html(report: Report, title: str = "wallclock report") -> str:
     )
 
     contracts = "".join(f"<li><code>{html.escape(c.describe())}</code></li>" for c in report.contracts)
+    repairs_html = ""
+    if report.repairs:
+        passing = [r for r in report.repairs if r.ok]
+        items: list[str] = []
+        if passing:
+            items.append(f"<p>verified repairs ({len(passing)}):</p><ul>")
+            for r in passing[:5]:
+                items.append(
+                    f"<li><code>[{r.cost}]</code> {html.escape(r.description)} "
+                    f"&rarr; <code>{html.escape(r.schedule.describe())}</code></li>"
+                )
+            items.append("</ul>")
+        else:
+            items.append(
+                "<p>no repair found inside the search space; the closest candidates still fail:</p><ul>"
+            )
+            for r in report.repairs[:3]:
+                items.append(
+                    f"<li><code>[{r.cost}]</code> {html.escape(r.description)} "
+                    f"&rarr; {r.errors} error(s)</li>"
+                )
+            items.append("</ul>")
+        repairs_html = "<h2>Repairs</h2>" + "".join(items)
     counts = {
         "runs": len(sim.firings),
         "skipped": len(sim.skipped),
@@ -198,6 +259,7 @@ def render_html(report: Report, title: str = "wallclock report") -> str:
 {''.join(panels)}
 <h2>Findings</h2>
 {table}
+{repairs_html}
 <footer>Generated by wallclock {_version()} &middot; exhaustive over the window: every recurrence was
 resolved and every run checked &middot; verdict is only as good as the tzdata shown above.</footer>
 </body></html>"""
@@ -262,15 +324,19 @@ def _timeline_svg(sim: Simulation, tr: Transition) -> str:
             f"<title>skipped {html.escape(local.isoformat())}</title></g>"
         )
     title = (
-        f"{zone.name}: clocks jump {format_offset(tr.before)} &rarr; {format_offset(tr.after)} "
+        f"{zone.name}: clocks jump {format_offset(tr.before)} -> {format_offset(tr.after)} "
         f"at {_iso(tr.at)}"
+    )
+    title_html = (
+        f"{html.escape(zone.name)}: clocks jump {format_offset(tr.before)} &rarr; "
+        f"{format_offset(tr.after)} at {_iso(tr.at)}"
     )
     note = (
         "wall-clock time skipped" if tr.is_gap else "wall-clock time repeated"
     )
     return (
         "<div class='panel'>"
-        f"<div style='font-weight:600;margin:4px 0 2px'>{title}</div>"
+        f"<div style='font-weight:600;margin:4px 0 2px'>{title_html}</div>"
         f"<div class='dim' style='font-size:12px'>{note}; axis labels are local wall clock</div>"
         f"<svg viewBox='0 0 {width} {height}' width='100%' role='img' aria-label='{html.escape(title)}'>"
         f"{''.join(parts)}</svg></div>"
@@ -304,7 +370,7 @@ def _overview_svg(sim: Simulation) -> str:
         )
     return (
         "<div class='panel'>"
-        f"<div style='font-weight:600;margin:4px 0 2px'>{zone.name}: first 7 days</div>"
+        f"<div style='font-weight:600;margin:4px 0 2px'>{html.escape(zone.name)}: first 7 days</div>"
         "<div class='dim' style='font-size:12px'>no offset changes inside the window</div>"
         f"<svg viewBox='0 0 {width} {height}' width='100%' role='img'>"
         f"{''.join(parts)}</svg></div>"
@@ -349,6 +415,7 @@ def render_ics(
 
 
 def _ics_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 

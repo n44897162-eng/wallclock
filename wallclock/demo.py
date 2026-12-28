@@ -1,4 +1,4 @@
-"""The built-in tour: six small schedules that each break in a different way.
+"""The built-in tour: seven small schedules that each break in a different way.
 
 Every case is chosen because the *specification looks reasonable* and the
 failure is silent: nothing crashes, no log line is written, the job just does
@@ -179,7 +179,7 @@ def _index(reports) -> str:
 <title>wallclock demo</title></head>
 <body style="background:#0b1020;color:#e5e7eb;font:15px/1.6 ui-sans-serif,system-ui;padding:32px">
 <h1>wallclock demo</h1>
-<p class="dim" style="color:#94a3b8">Six schedules that look fine and break silently.</p>
+<p class="dim" style="color:#94a3b8">Seven schedules that look fine and break silently.</p>
 <ol>{''.join(items)}</ol>
 <p><a href="https://pypi.org/project/wallclock/" style="color:#60a5fa">wallclock</a></p>
 </body></html>"""

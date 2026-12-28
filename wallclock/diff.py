@@ -14,6 +14,7 @@ or removed.
 from __future__ import annotations
 
 import bisect
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
@@ -131,33 +132,48 @@ def diff(
         out.report_a = verify(a, parsed, lo, hi)
         out.report_b = verify(b, parsed, lo, hi)
 
-    b_by_instant = {f.utc: f for f in fb}
+    b_counts = Counter(f.utc for f in fb)
+    used_b_counts: Counter = Counter()
     unmatched_a: list[Firing] = []
-    used_b: set[datetime] = set()
     for f in fa:
-        if f.utc in b_by_instant:
+        if used_b_counts[f.utc] < b_counts[f.utc]:
             out.common.append(f)
-            used_b.add(f.utc)
+            used_b_counts[f.utc] += 1
         else:
             unmatched_a.append(f)
 
-    remaining_b = [f for f in fb if f.utc not in used_b]
+    remaining_b: list[Firing] = []
+    seen_b: Counter = Counter()
+    for f in fb:
+        if seen_b[f.utc] < used_b_counts[f.utc]:
+            seen_b[f.utc] += 1
+            continue
+        remaining_b.append(f)
     remaining_b.sort(key=lambda f: f.utc)
     b_times = [f.utc for f in remaining_b]
     claimed: set[int] = set()
 
     for f in unmatched_a:
         idx = bisect.bisect_left(b_times, f.utc)
-        best: int | None = None
-        best_delta: timedelta | None = None
-        for j in (idx - 1, idx):
-            if 0 <= j < len(remaining_b) and j not in claimed:
-                delta = remaining_b[j].utc - f.utc
-                if abs(delta) <= tolerance and (best_delta is None or abs(delta) < abs(best_delta)):
-                    best, best_delta = j, delta
-        if best is None:
+        right = idx
+        while right < len(remaining_b) and right in claimed:
+            right += 1
+        left = idx - 1
+        while left >= 0 and left in claimed:
+            left -= 1
+        candidates: list[tuple[timedelta, int, timedelta]] = []
+        if right < len(remaining_b):
+            delta = remaining_b[right].utc - f.utc
+            if abs(delta) <= tolerance:
+                candidates.append((abs(delta), right, delta))
+        if left >= 0:
+            delta = remaining_b[left].utc - f.utc
+            if abs(delta) <= tolerance:
+                candidates.append((abs(delta), left, delta))
+        if not candidates:
             out.removed.append(f)
         else:
+            _, best, _ = min(candidates, key=lambda item: (item[0], item[1]))
             claimed.add(best)
             out.moved.append((f, remaining_b[best]))
 
