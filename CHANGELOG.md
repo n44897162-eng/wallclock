@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project aims at
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Vixie cron shortcut macro handling and validation in `wallclock/cron.py`
+  (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`,
+  `@hourly`, case-insensitive and whitespace-trimmed), with an explicit
+  `SpecError` explaining why `@reboot` is rejected (event-driven rather than
+  wall-clock scheduled) and full CLI/unit test coverage across `check`, `diff`,
+  and `repair`.
+- `wallclock/parsing.py` for duration and local time-range parsing/formatting
+  (`parse_duration`, `format_duration`, `parse_time_range`, `parse_local_window`),
+  re-exported from `wallclock/verify.py` for full backward compatibility.
+- `[project.urls]` (`Homepage`, `Repository`, `Issues`, `Changelog`) in
+  `pyproject.toml` for PyPI readiness.
+
+### Changed
+
+- Modularized `wallclock/verify.py` by extracting duration and time-range
+  parsing/formatting helpers into `wallclock/parsing.py` and cleaning up
+  internal imports across the package.
+
+### Fixed
+
+- Reconciled README test-count drift so all sections match the live `pytest`
+  suite, and documented Vixie cron macro support in `README.md`.
+
 ## [0.2.0] - 2026-11-21
 
 ### Added

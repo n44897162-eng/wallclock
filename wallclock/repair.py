@@ -18,13 +18,13 @@ point is to replace "this should work" with "this does work over the window".
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Iterable, Sequence
 
-from .cron import Cron, parse_cron
+from .cron import Cron
 from .errors import SpecError
-from .rrule import parse_rrule
+from .parsing import format_duration
 from .schedule import Schedule
 from .tz import Policy
 from .verify import Contract, Report, parse_contract, simulate, verify
@@ -230,7 +230,5 @@ def _render(values: Iterable[int], modulus: int) -> str:
 
 
 def _signed(delta: timedelta) -> str:
-    from .verify import format_duration
-
     text = format_duration(abs(delta))
     return ("+" if delta >= timedelta(0) else "-") + text

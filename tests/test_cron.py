@@ -39,9 +39,108 @@ def test_sunday_may_be_7() -> None:
 
 def test_macros() -> None:
     assert parse_cron("@daily") == parse_cron("0 0 * * *")
+    assert parse_cron("@midnight") == parse_cron("0 0 * * *")
     assert parse_cron("@hourly") == parse_cron("0 * * * *")
     assert parse_cron("@weekly") == parse_cron("0 0 * * 0")
+    assert parse_cron("@monthly") == parse_cron("0 0 1 * *")
     assert parse_cron("@yearly") == parse_cron("0 0 1 1 *")
+    assert parse_cron("@annually") == parse_cron("0 0 1 1 *")
+
+
+@pytest.mark.parametrize(
+    "macro,expected",
+    [
+        ("@yearly", "0 0 1 1 *"),
+        ("@annually", "0 0 1 1 *"),
+        ("@monthly", "0 0 1 * *"),
+        ("@weekly", "0 0 * * 0"),
+        ("@daily", "0 0 * * *"),
+        ("@midnight", "0 0 * * *"),
+        ("@hourly", "0 * * * *"),
+        ("  @DAILY  ", "0 0 * * *"),
+        ("\t@Hourly\n", "0 * * * *"),
+        ("@AnNuAlLy", "0 0 1 1 *"),
+        ("  @MIDNIGHT ", "0 0 * * *"),
+        ("@Weekly", "0 0 * * 0"),
+        ("@MONTHLY", "0 0 1 * *"),
+        ("@YEARLY", "0 0 1 1 *"),
+    ],
+)
+def test_macros_case_insensitive_and_trimmed(macro: str, expected: str) -> None:
+    parsed = parse_cron(macro)
+    canonical = parse_cron(expected)
+    assert parsed == canonical
+    assert parsed.expr == expected
+    assert not parsed.or_semantics()
+
+
+@pytest.mark.parametrize("expr", ["@reboot", "@REBOOT", "  @Reboot\t"])
+def test_reboot_macro_rejected_with_clear_error(expr: str) -> None:
+    with pytest.raises(SpecError, match=r"event-driven.*wall-clock"):
+        parse_cron(expr)
+
+
+@pytest.mark.parametrize("expr", ["@nope", "@biweekly", "@daily extra", "@"])
+def test_unknown_macros_raise_with_supported_list(expr: str) -> None:
+    with pytest.raises(SpecError, match=r"unknown cron macro.*@daily"):
+        parse_cron(expr)
+
+
+def test_macros_work_with_check_diff_and_repair(capsys) -> None:
+    from wallclock.cli import main
+
+    # Santiago shifts clocks at midnight, so @daily skips a run in September 2026.
+    code = main(
+        [
+            "check", "--cron", "@daily", "--tz", "America/Santiago",
+            "--from", "2026-08-15", "--to", "2026-10-01", "--min-per-day", "1",
+        ]
+    )
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "FAIL" in out and "min_per_day" in out and "skipped_occurrence" in out
+
+    # Moving @daily to 01:00 fixes the midnight DST hole.
+    code = main(
+        [
+            "diff", "--a-cron", "@daily", "--b-cron", "0 1 * * *",
+            "--tz", "America/Santiago", "--from", "2026-08-15", "--to", "2026-10-01",
+            "--min-per-day", "1", "--fail-on", "regression",
+        ]
+    )
+    assert code == 0
+    assert "verdict: improved" in capsys.readouterr().out
+
+    # Repair synthesizes verified fixes for a macro schedule.
+    code = main(
+        [
+            "repair", "--cron", "@daily", "--tz", "America/Santiago",
+            "--from", "2026-08-15", "--to", "2026-10-01", "--min-per-day", "1",
+        ]
+    )
+    assert code == 1
+    assert "verified repairs" in capsys.readouterr().out
+
+    # @hourly skips 02:00 on Berlin spring-forward day, leaving only 23 runs that day.
+    code = main(
+        [
+            "check", "--cron", "@hourly", "--tz", "Europe/Berlin",
+            "--from", "2026-03-28", "--to", "2026-03-30", "--min-per-day", "24",
+        ]
+    )
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "min_per_day" in out and "skipped_occurrence" in out
+
+    # @reboot exits 2 via CLI with an explanation.
+    code = main(
+        [
+            "check", "--cron", "@reboot", "--tz", "UTC",
+            "--from", "2026-01-01", "--to", "2026-02-01",
+        ]
+    )
+    assert code == 2
+    assert "event-driven" in capsys.readouterr().err
 
 
 def test_dom_dow_are_ored_when_neither_is_starred() -> None:

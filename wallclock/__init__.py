@@ -27,6 +27,7 @@ from .tz import (
 
 from .cron import Cron, parse_cron
 from .diff import Diff, diff
+from .parsing import format_duration, parse_duration
 from .repair import Repair, repair
 from .rrule import RRule, parse_rrule
 from .schedule import Firing, Schedule
@@ -35,10 +36,8 @@ from .verify import (
     Finding,
     Report,
     detect_anomalies,
-    format_duration,
     horizon,
     parse_contract,
-    parse_duration,
     simulate,
     verify,
 )

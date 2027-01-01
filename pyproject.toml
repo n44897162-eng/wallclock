@@ -46,6 +46,12 @@ test = [
   "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
+[project.urls]
+Homepage = "https://github.com/n44897162-eng/wallclock"
+Repository = "https://github.com/n44897162-eng/wallclock"
+Issues = "https://github.com/n44897162-eng/wallclock/issues"
+Changelog = "https://github.com/n44897162-eng/wallclock/blob/main/CHANGELOG.md"
+
 [project.scripts]
 wallclock = "wallclock.cli:main"
 
