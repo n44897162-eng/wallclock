@@ -18,8 +18,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from .parsing import format_duration
 from .schedule import Firing, Schedule
-from .verify import Report, format_duration, parse_contract, simulate, verify
+from .verify import Report, parse_contract, simulate, verify
 
 
 @dataclass

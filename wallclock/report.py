@@ -13,9 +13,10 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Sequence
 
+from .parsing import format_duration
 from .schedule import Firing, Schedule
 from .tz import UTC, Transition, format_offset
-from .verify import Report, Simulation, format_duration, full_days
+from .verify import Report, Simulation
 
 _SEV_COLOR = {"error": "#f87171", "warning": "#fbbf24", "info": "#60a5fa"}
 _KIND_COLOR = {

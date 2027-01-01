@@ -109,6 +109,12 @@ contracts:
 window: {from: 2026-01-01, to: 2027-01-01}
 ```
 
+Cron schedules accept standard 5-field expressions as well as Vixie shortcut
+macros (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`,
+`@hourly`, case-insensitive) anywhere `--cron` or `schedule.cron` is used;
+`@reboot` is rejected with a `SpecError` because it is event-driven rather than
+wall-clock scheduled.
+
 ## Structural findings (no contract needed)
 
 | code | severity | meaning |
@@ -238,7 +244,7 @@ an explicit input (`gap=skip|shift_forward|shift_backward|clamp_end`,
 
 ## Validation
 
-* **229 tests, 5.8 s.** `python3 -m pytest`.
+* **307 tests.** `python3 -m pytest`.
 * **RRULE ↔ dateutil**: 250 randomly generated rules, byte-identical sequences
   over a two-year horizon.
 * **cron ↔ croniter**: 150 random expressions, identical over 60 days.
@@ -281,7 +287,9 @@ file.
 
 ## Limitations
 
-* 5-field cron (no seconds, no Quartz `L/W/#`); RRULE subset without
+* 5-field cron plus Vixie shortcut macros (`@yearly`, `@annually`, `@monthly`,
+  `@weekly`, `@daily`, `@midnight`, `@hourly`; `@reboot` is rejected as
+  event-driven); no seconds, no Quartz `L/W/#`; RRULE subset without
   `BYWEEKNO`/`BYYEARDAY`/`BYSECOND` and sub-hourly frequencies.
 * No catch-up/backfill semantics (a daemon that runs missed jobs later is a
   different model), no leap seconds.
@@ -300,16 +308,17 @@ examples/              runnable YAML configs (one fails on purpose, one fixes it
 CHANGELOG.md           what changed, per release
 CONTRIBUTING.md        how to add a contract or an anomaly
 wallclock/tz.py        transitions (to the second) + gap/overlap resolution policies
-wallclock/cron.py      Vixie cron parser/expander, including the DOM/DOW OR trap
-wallclock/rrule.py      RFC 5545 subset, BYSETPOS, WKST, COUNT/UNTIL
+wallclock/cron.py      Vixie cron parser/expander (5-field + @daily/@hourly/... macros) & DOM/DOW OR trap
+wallclock/rrule.py     RFC 5545 subset, BYSETPOS, WKST, COUNT/UNTIL
 wallclock/schedule.py  rule + zone + policy -> firings (and the ones that vanish)
+wallclock/parsing.py   duration and local time-range parsing and formatting
 wallclock/verify.py    contracts, anomalies, exhaustive verification, reports
 wallclock/diff.py      semantic diff of two schedules
 wallclock/repair.py    verified repair synthesis
 wallclock/report.py    text / markdown / JSON / self-contained HTML timeline / .ics
 wallclock/explain.py   the definition behind every contract and finding code
 wallclock/cli.py       the `wallclock` command
-tests/                 284 tests, including the differential oracles
+tests/                 307 tests, including the differential oracles
 scripts/bench.py       the benchmark table above
 docs/MODEL.md          formal model, scope of the guarantee, assumptions
 ```

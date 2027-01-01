@@ -341,3 +341,21 @@ def test_new_contract_validation() -> None:
         parse_contract({"min_per_week": -1})
     with pytest.raises(SpecError):
         parse_contract({"local_window": "22:00-02:00"})  # still refuses to wrap
+
+
+def test_parsing_module_reexported_from_verify() -> None:
+    import importlib
+
+    parsing = importlib.import_module("wallclock.parsing")
+    verify_mod = importlib.import_module("wallclock.verify")
+
+    for name in (
+        "_DURATION_RE",
+        "_UNIT_SECONDS",
+        "format_duration",
+        "parse_duration",
+        "parse_local_window",
+        "parse_time_range",
+    ):
+        assert getattr(verify_mod, name) is getattr(parsing, name)
+

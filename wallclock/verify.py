@@ -22,109 +22,27 @@ Two families of output:
 
 from __future__ import annotations
 
-import math
-import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Iterable, Sequence
+from datetime import UTC, date, datetime, time, timedelta
 
-from .cron import parse_cron
 from .errors import HorizonError, SpecError
+from .parsing import (
+    _DURATION_RE as _DURATION_RE,
+    _UNIT_SECONDS as _UNIT_SECONDS,
+    format_duration as format_duration,
+    parse_duration as parse_duration,
+    parse_local_window as parse_local_window,
+    parse_time_range as parse_time_range,
+)
 from .schedule import Firing, Schedule
 from .tz import Transition, Zone, format_offset, get_zone, tzdata_version
 
-UTC = timezone.utc
 SECOND = timedelta(seconds=1)
 SEVERITIES = ("info", "warning", "error")
 _RANK = {s: i for i, s in enumerate(SEVERITIES)}
 _MAX_FINDINGS_PER_CODE = 40
-
-_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)([smhdwy])")
-_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "y": 365 * 86400}
-
-
-# ---------------------------------------------------------------------------
-# small parsers
-# ---------------------------------------------------------------------------
-def parse_duration(text: str | int | float) -> timedelta:
-    """``26h``, ``1d2h``, ``90m``, ``45s`` ... -> timedelta."""
-    if isinstance(text, timedelta):
-        if text < timedelta(0):
-            raise SpecError("duration must be >= 0")
-        return text
-    if isinstance(text, bool):
-        raise SpecError(f"bad duration {text!r} (use e.g. 26h, 1d2h, 90m)")
-    if isinstance(text, (int, float)):
-        value = float(text)
-        if not math.isfinite(value) or value < 0:
-            raise SpecError(f"bad duration {text!r} (must be a finite number >= 0)")
-        try:
-            return timedelta(seconds=value)
-        except (OverflowError, ValueError):
-            raise SpecError(f"bad duration {text!r} (out of range)") from None
-    raw = str(text).strip().lower().replace(" ", "")
-    if not raw:
-        raise SpecError("empty duration")
-    pos = 0
-    total = 0.0
-    for m in _DURATION_RE.finditer(raw):
-        if m.start() != pos:
-            raise SpecError(f"bad duration {text!r} (use e.g. 26h, 1d2h, 90m)")
-        total += float(m.group(1)) * _UNIT_SECONDS[m.group(2)]
-        pos = m.end()
-    if pos != len(raw):
-        raise SpecError(f"bad duration {text!r} (use e.g. 26h, 1d2h, 90m)")
-    try:
-        return timedelta(seconds=total)
-    except (OverflowError, ValueError):
-        raise SpecError(f"bad duration {text!r} (out of range)") from None
-
-
-def format_duration(delta: timedelta) -> str:
-    total = int(round(delta.total_seconds()))
-    sign = "-" if total < 0 else ""
-    total = abs(total)
-    if total == 0:
-        return "0s"
-    days, rest = divmod(total, 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes, seconds = divmod(rest, 60)
-    parts = []
-    if days >= 365:
-        years, days = divmod(days, 365)
-        parts.append(f"{years}y")
-    if days:
-        parts.append(f"{days}d")
-    if hours:
-        parts.append(f"{hours}h")
-    if minutes:
-        parts.append(f"{minutes}m")
-    if seconds and not days:
-        parts.append(f"{seconds}s")
-    return sign + "".join(parts)
-
-
-def parse_time_range(text: str, allow_wrap: bool) -> tuple[time, time]:
-    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", text or "")
-    if not m:
-        raise SpecError(f"bad time range {text!r} (use HH:MM-HH:MM)")
-    h1, m1, h2, m2 = (int(x) for x in m.groups())
-    if not (0 <= h1 < 24 and 0 <= h2 < 24 and 0 <= m1 < 60 and 0 <= m2 < 60):
-        raise SpecError(f"bad time range {text!r}")
-    start, end = time(h1, m1), time(h2, m2)
-    if start == end:
-        raise SpecError(f"empty time range {text!r}")
-    if not allow_wrap and start > end:
-        raise SpecError("this window must not cross midnight (start must be before end)")
-    return start, end
-
-
-def parse_local_window(text: str) -> tuple[time, time]:
-    try:
-        return parse_time_range(text, allow_wrap=False)
-    except SpecError as exc:
-        raise SpecError(f"local_window: {exc}") from None
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +90,7 @@ class Simulation:
 @dataclass
 class Report:
     simulation: Simulation
-    contracts: list["Contract"]
+    contracts: list[Contract]
     findings: list[Finding]
     tzdata: str | None = None
     repairs: list = field(default_factory=list)
@@ -262,7 +180,7 @@ class MaxGap(Contract):
             + list(sim.firings)
             + ([next_] if next_ is not None else [])
         )
-        for a, b in zip(sequence, sequence[1:]):
+        for a, b in zip(sequence, sequence[1:], strict=False):
             gap = b.utc - a.utc
             if gap > self.limit:
                 out.append(
@@ -801,12 +719,12 @@ def detect_anomalies(sim: Simulation) -> list[Finding]:
 def _jitter(sim: Simulation) -> list[Finding]:
     if len(sim.firings) < 4:
         return []
-    gaps = [b.utc - a.utc for a, b in zip(sim.firings, sim.firings[1:])]
+    gaps = [b.utc - a.utc for a, b in zip(sim.firings, sim.firings[1:], strict=False)]
     modal, modal_n = Counter(gaps).most_common(1)[0]
     if modal_n < 0.6 * len(gaps):
         return []  # not a regular schedule; a "wobble" is meaningless
     out: list[Finding] = []
-    for (a, b), gap in zip(zip(sim.firings, sim.firings[1:]), gaps):
+    for (a, b), gap in zip(zip(sim.firings, sim.firings[1:], strict=False), gaps, strict=True):
         if abs(gap - modal) > timedelta(seconds=60):
             out.append(
                 Finding(

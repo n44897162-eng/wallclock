@@ -23,6 +23,7 @@ seconds). If you add a test that needs a minute, it is probably testing too much
 | `wallclock/cron.py` | Vixie cron parsing and wall-clock expansion |
 | `wallclock/rrule.py` | RFC 5545 subset expansion |
 | `wallclock/schedule.py` | rule + zone + policy -> firings (and dropped ones) |
+| `wallclock/parsing.py` | duration and local time-range parsing and formatting |
 | `wallclock/verify.py` | contracts, anomalies, exhaustive verification |
 | `wallclock/diff.py` / `repair.py` | comparison and bounded repair search |
 | `wallclock/report.py` / `cli.py` | text/JSON/HTML/ICS and the command line |

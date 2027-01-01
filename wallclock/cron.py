@@ -12,13 +12,18 @@ two details that bite people:
 
 2. **Cron has no timezone of its own.**  These are wall-clock matchers; mapping
    them to instants is the job of :mod:`wallclock.schedule`.
+
+Standard Vixie shortcut macros (``@yearly``, ``@annually``, ``@monthly``,
+``@weekly``, ``@daily``, ``@midnight``, ``@hourly``) are expanded to their
+canonical 5-field equivalents.  ``@reboot`` is rejected because it is
+event-driven (daemon startup) rather than wall-clock scheduled.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Iterable, Iterator, Mapping
 
 from .errors import SpecError
 
@@ -135,14 +140,20 @@ class Cron:
 
     # -- construction ------------------------------------------------------
     @classmethod
-    def parse(cls, expr: str) -> "Cron":
+    def parse(cls, expr: str) -> Cron:
         if not isinstance(expr, str) or not expr.strip():
             raise SpecError("empty cron expression")
         text = " ".join(expr.split())
         if text.startswith("@"):
-            macro = _MACROS.get(text.lower())
+            lowered = text.lower()
+            if lowered == "@reboot":
+                raise SpecError(
+                    "'@reboot' is event-driven (runs at startup) rather than a wall-clock schedule"
+                )
+            macro = _MACROS.get(lowered)
             if macro is None:
-                raise SpecError(f"unknown cron macro {text!r}")
+                supported = ", ".join(_MACROS)
+                raise SpecError(f"unknown cron macro {text!r} (supported: {supported})")
             return cls.parse(macro)
         parts = text.split(" ")
         if len(parts) != 5:
@@ -155,7 +166,7 @@ class Cron:
                 raise SpecError("'?' is not cron syntax; use '*'")
         parsed = {}
         star = {}
-        for (name, lo, hi, names), part in zip(_FIELDS, parts):
+        for (name, lo, hi, names), part in zip(_FIELDS, parts, strict=True):
             parsed[name] = _parse_field(part, name, lo, hi, names)
             star[name] = any(item.strip().startswith("*") for item in part.split(","))
         return cls(

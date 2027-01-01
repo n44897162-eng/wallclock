@@ -24,18 +24,12 @@ from pathlib import Path
 from . import __version__
 from .diff import diff as diff_schedules
 from .errors import WallclockError
+from .parsing import format_duration, parse_duration
 from .repair import repair as repair_schedule
 from .report import render_html, render_ics, render_json, render_markdown, render_text
 from .schedule import Schedule
 from .tz import AMBIGUOUS_POLICIES, GAP_POLICIES, UTC, Policy, format_offset, get_zone, list_zones
-from .verify import (
-    format_duration,
-    horizon,
-    parse_contract,
-    parse_duration,
-    simulate,
-    verify,
-)
+from .verify import horizon, parse_contract, simulate, verify
 
 CONFIG_SUFFIXES = (".yaml", ".yml", ".json")
 
@@ -70,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     sch = argparse.ArgumentParser(add_help=False)
-    sch.add_argument("--cron", help="5-field cron expression")
+    sch.add_argument("--cron", help="5-field cron expression or Vixie macro (@daily, @hourly, ...)")
     sch.add_argument("--rrule", help="RFC 5545 RRULE (strict subset)")
     sch.add_argument("--dtstart", help="RRULE anchor, ISO 8601 wall clock")
     sch.add_argument("--tz", default="UTC", help="IANA timezone (default UTC)")
